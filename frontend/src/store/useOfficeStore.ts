@@ -1,5 +1,6 @@
 import { create } from 'zustand';
 import { SPAWN_POSITION } from '../config/officeLayout.ts';
+import { supabase } from '../services/supabaseClient.ts';
 import type {
   AuthSession,
   ConnectionStatus,
@@ -339,6 +340,7 @@ export const useOfficeStore = create<OfficeStoreState>((set, get) => ({
     persistSession(null);
     remoteAvatarsRef.clear();
     localAvatarRef.seatId = null;
+    void supabase.auth.signOut();
     set({
       isAuthenticated: false,
       authInitialized: true,

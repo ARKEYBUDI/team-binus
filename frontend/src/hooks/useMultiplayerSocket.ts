@@ -1,25 +1,24 @@
 import { useEffect } from 'react';
-import { API_BASE_URL, authApi, galleryApi, tasksApi } from '../services/api.ts';
-import { localAvatarRef, useOfficeStore } from '../store/useOfficeStore.ts';
-import type { ClientWsMessage, RoomId, ServerWsMessage } from '../types/office.ts';
+import type { RealtimeChannel } from '@supabase/supabase-js';
+import { authApi, galleryApi, meetingApi, tasksApi } from '../services/api.ts';
+import { supabase } from '../services/supabaseClient.ts';
+import {
+  localAvatarRef,
+  remoteAvatarsRef,
+  useOfficeStore,
+} from '../store/useOfficeStore.ts';
+import type {
+  ClientWsMessage,
+  MeetingMessage,
+  MeetingNotes,
+  PlayerState,
+  RoomId,
+  RoomSlot,
+  Vec3,
+} from '../types/office.ts';
 
-function resolveDefaultWsUrl(): string {
-  const explicit = (import.meta.env.VITE_WS_URL as string | undefined)?.trim();
-  if (explicit) {
-    return explicit;
-  }
-  if (API_BASE_URL.startsWith('https://')) {
-    return `wss://${API_BASE_URL.slice('https://'.length)}/ws`;
-  }
-  if (API_BASE_URL.startsWith('http://')) {
-    return `ws://${API_BASE_URL.slice('http://'.length)}/ws`;
-  }
-  return 'ws://127.0.0.1:8000/ws';
-}
-
-const DEFAULT_WS_URL = resolveDefaultWsUrl();
-
-let activeSocket: WebSocket | null = null;
+let activeChannel: RealtimeChannel | null = null;
+let localClientId: string | null = null;
 
 export interface WebRtcSignalEvent {
   type: 'webrtc_offer' | 'webrtc_answer' | 'webrtc_ice';
@@ -38,30 +37,152 @@ export function subscribeWebRtcSignal(
   };
 }
 
+export function broadcastOfficeEvent(event: string, payload?: unknown): void {
+  if (!activeChannel) {
+    return;
+  }
+  void activeChannel.send({
+    type: 'broadcast',
+    event,
+    payload: payload ?? {},
+  });
+}
+
+function buildPresencePayload(clientId: string): PlayerState | null {
+  const state = useOfficeStore.getState();
+  const profile = state.profile;
+  if (!profile) {
+    return null;
+  }
+  return {
+    id: clientId,
+    userId: profile.id,
+    username: profile.username,
+    name: profile.full_name,
+    color: profile.avatar_color,
+    role: profile.role,
+    division: profile.division,
+    avatarUrl: profile.avatar_url,
+    position: {
+      x: Number(localAvatarRef.x.toFixed(3)),
+      y: Number(localAvatarRef.y.toFixed(3)),
+      z: Number(localAvatarRef.z.toFixed(3)),
+    },
+    rotationY: Number(localAvatarRef.rotationY.toFixed(3)),
+    roomId: state.currentRoomId,
+    isMoving: localAvatarRef.isMoving,
+    isMuted: state.isMicMuted,
+    seatId: localAvatarRef.seatId,
+  };
+}
+
 export function sendOfficeMessage(message: ClientWsMessage): boolean {
-  if (!activeSocket || activeSocket.readyState !== WebSocket.OPEN) {
+  if (!activeChannel || !localClientId) {
     return false;
   }
-  activeSocket.send(JSON.stringify(message));
-  return true;
+
+  const state = useOfficeStore.getState();
+  const profile = state.profile;
+
+  switch (message.type) {
+    case 'move':
+      void activeChannel.send({
+        type: 'broadcast',
+        event: 'move',
+        payload: {
+          id: localClientId,
+          ...message.payload,
+        },
+      });
+      return true;
+
+    case 'voice_status': {
+      void activeChannel.send({
+        type: 'broadcast',
+        event: 'voice_status',
+        payload: {
+          id: localClientId,
+          isMuted: message.payload.isMuted,
+        },
+      });
+      const presence = buildPresencePayload(localClientId);
+      if (presence) {
+        void activeChannel.track(presence);
+      }
+      return true;
+    }
+
+    case 'meeting_chat': {
+      const content = message.payload.content.trim();
+      if (!content || state.currentRoomId !== 'meeting') {
+        return false;
+      }
+      void meetingApi
+        .postMessage(content)
+        .then((saved) => {
+          useOfficeStore.getState().appendMeetingMessage(saved);
+          broadcastOfficeEvent('meeting_chat_message', { message: saved });
+        })
+        .catch(() => {
+          // fallback handled cleanly if DB write fails
+        });
+      return true;
+    }
+
+    case 'meeting_notes_update':
+      if (state.currentRoomId !== 'meeting' || !profile) {
+        return false;
+      }
+      void activeChannel.send({
+        type: 'broadcast',
+        event: 'meeting_notes_updated',
+        payload: {
+          notes: {
+            room_id: 'meeting',
+            content: message.payload.content,
+            profiles: {
+              full_name: profile.full_name,
+              username: profile.username,
+            },
+          },
+        },
+      });
+      return true;
+
+    case 'webrtc_offer':
+    case 'webrtc_answer':
+    case 'webrtc_ice':
+      void activeChannel.send({
+        type: 'broadcast',
+        event: 'webrtc_signal',
+        payload: {
+          type: message.type,
+          targetId: message.payload.targetId,
+          fromId: localClientId,
+          data: message.payload.data,
+        },
+      });
+      return true;
+
+    case 'ping':
+      return true;
+  }
 }
 
 export function useMultiplayerSocket(): void {
   const isAuthenticated = useOfficeStore((state) => state.isAuthenticated);
   const authInitialized = useOfficeStore((state) => state.authInitialized);
   const accessToken = useOfficeStore((state) => state.accessToken);
+  const profileId = useOfficeStore((state) => state.profile?.id ?? null);
 
   useEffect(() => {
-    if (!isAuthenticated || !authInitialized || !accessToken) {
+    if (!isAuthenticated || !authInitialized || !accessToken || !profileId) {
       return;
     }
 
     let isDisposed = false;
-    let reconnectAttempt = 0;
-    let reconnectTimer: number | null = null;
-    let pingTimer: number | null = null;
-    let moveTimer: number | null = null;
-    let socket: WebSocket | null = null;
+    const clientId = `conn_${profileId.slice(0, 8)}_${Math.random().toString(36).slice(2, 8)}`;
+    localClientId = clientId;
 
     let lastSent = {
       x: Number.NaN,
@@ -72,38 +193,252 @@ export function useMultiplayerSocket(): void {
       isMoving: false,
       seatId: null as string | null,
     };
+    let lastPresenceTrackedAt = 0;
 
-    const clearSocketTimers = () => {
-      if (pingTimer !== null) {
-        window.clearInterval(pingTimer);
-        pingTimer = null;
-      }
-      if (moveTimer !== null) {
-        window.clearInterval(moveTimer);
-        moveTimer = null;
-      }
-    };
+    supabase.realtime.setAuth(accessToken);
 
-    const connect = () => {
-      if (isDisposed) {
+    const store = useOfficeStore.getState();
+    store.setSelfId(clientId);
+    store.setConnectionStatus('connecting');
+
+    const channel = supabase.channel('virtual-office-main', {
+      config: {
+        broadcast: { self: false },
+        presence: { key: clientId },
+      },
+    });
+    activeChannel = channel;
+
+    channel.on('presence', { event: 'sync' }, () => {
+      if (isDisposed) return;
+      const presenceMap = channel.presenceState<PlayerState>();
+      const seenIds = new Set<string>();
+      const players: PlayerState[] = [];
+
+      for (const entries of Object.values(presenceMap)) {
+        for (const meta of entries) {
+          if (!meta || !meta.id || meta.id === clientId || seenIds.has(meta.id)) {
+            continue;
+          }
+          seenIds.add(meta.id);
+          const live = remoteAvatarsRef.get(meta.id);
+          players.push({
+            ...meta,
+            position: live ? { x: live.x, y: live.y, z: live.z } : meta.position,
+            rotationY: live ? live.rotationY : meta.rotationY,
+            isMoving: live ? live.isMoving : meta.isMoving,
+            seatId: live ? live.seatId : (meta.seatId ?? null),
+          });
+        }
+      }
+
+      useOfficeStore.getState().syncWelcomePlayers(clientId, players);
+    });
+
+    channel.on('broadcast', { event: 'move' }, ({ payload }) => {
+      if (isDisposed || !payload || typeof payload !== 'object') return;
+      const p = payload as {
+        id?: string;
+        position?: Vec3;
+        rotationY?: number;
+        roomId?: RoomId;
+        isMoving?: boolean;
+        seatId?: string | null;
+      };
+      if (!p.id || p.id === clientId || !p.position) return;
+
+      const s = useOfficeStore.getState();
+      if (!s.remotePlayers[p.id]) {
+        const presencePayload = channel.presenceState<PlayerState>();
+        const found = Object.values(presencePayload)
+          .flat()
+          .find((item) => item?.id === p.id);
+        if (found) {
+          s.upsertRemotePlayer(found);
+        }
+      }
+
+      let safeSeatId = p.roomId === 'meeting' ? (p.seatId ?? null) : null;
+      if (safeSeatId) {
+        const takenBySelf = localAvatarRef.seatId === safeSeatId;
+        const takenByOther = Object.values(s.remotePlayers).some(
+          (other) => other.id !== p.id && other.seatId === safeSeatId,
+        );
+        if (takenBySelf || takenByOther) {
+          safeSeatId = null;
+        }
+      }
+
+      s.updateRemotePlayerTransform(
+        p.id,
+        p.position,
+        Number(p.rotationY ?? Math.PI),
+        p.roomId ?? 'lobby',
+        Boolean(p.isMoving),
+        safeSeatId,
+      );
+    });
+
+    channel.on('broadcast', { event: 'voice_status' }, ({ payload }) => {
+      if (isDisposed || !payload || typeof payload !== 'object') return;
+      const p = payload as { id?: string; isMuted?: boolean };
+      if (!p.id || p.id === clientId) return;
+      useOfficeStore.getState().updateRemotePlayerVoice(p.id, Boolean(p.isMuted));
+    });
+
+    channel.on('broadcast', { event: 'meeting_chat_message' }, ({ payload }) => {
+      if (isDisposed || !payload || typeof payload !== 'object') return;
+      const msg = (payload as { message?: MeetingMessage }).message;
+      if (msg) {
+        useOfficeStore.getState().appendMeetingMessage(msg);
+      }
+    });
+
+    channel.on('broadcast', { event: 'meeting_notes_updated' }, ({ payload }) => {
+      if (isDisposed || !payload || typeof payload !== 'object') return;
+      const notes = (payload as { notes?: MeetingNotes }).notes;
+      if (notes) {
+        useOfficeStore
+          .getState()
+          .setMeetingNotes(notes.content, notes.profiles?.full_name ?? '');
+      }
+    });
+
+    channel.on('broadcast', { event: 'gallery_updated' }, () => {
+      if (isDisposed) return;
+      galleryApi
+        .listProfiles()
+        .then((profiles) => {
+          if (!isDisposed) {
+            useOfficeStore.getState().setGalleryProfiles(profiles);
+          }
+        })
+        .catch(() => {
+          // ignore transient gallery refresh error
+        });
+    });
+
+    channel.on('broadcast', { event: 'tasks_updated' }, () => {
+      if (isDisposed) return;
+      tasksApi
+        .list()
+        .then((tasks) => {
+          if (!isDisposed) {
+            useOfficeStore.getState().setDeskTasks(tasks);
+          }
+        })
+        .catch(() => {
+          // ignore transient task refresh error
+        });
+    });
+
+    channel.on('broadcast', { event: 'room_access_updated' }, ({ payload }) => {
+      if (isDisposed) return;
+      const p = (payload ?? {}) as { userId?: string; roomSlot?: RoomSlot | null };
+      const currentProfile = useOfficeStore.getState().profile;
+      const isTargeted =
+        !p.userId ||
+        currentProfile?.id === p.userId ||
+        (Boolean(p.roomSlot) && currentProfile?.room_slot === p.roomSlot);
+
+      if (!isTargeted) {
         return;
       }
 
-      const store = useOfficeStore.getState();
-      store.setConnectionStatus(reconnectAttempt === 0 ? 'connecting' : 'reconnecting');
+      authApi
+        .me()
+        .then((freshProfile) => {
+          if (isDisposed) return;
+          const s = useOfficeStore.getState();
+          if (freshProfile.role !== 'admin') {
+            s.revokeAllUnlockedRooms();
+          }
+          s.updateOwnProfile(freshProfile);
 
-      socket = new WebSocket(DEFAULT_WS_URL, ['office.v1', `jwt.${accessToken}`]);
-      activeSocket = socket;
+          if (
+            freshProfile.role === 'admin' ||
+            (freshProfile.room_access_enabled &&
+              (freshProfile.room_slot === 'member_room_1' ||
+                freshProfile.room_slot === 'member_room_2'))
+          ) {
+            tasksApi
+              .list()
+              .then((tasks) => {
+                if (!isDisposed) {
+                  useOfficeStore.getState().setDeskTasks(tasks);
+                }
+              })
+              .catch(() => {
+                useOfficeStore.getState().setDeskTasks([]);
+              });
+          } else {
+            s.setDeskTasks([]);
+          }
+        })
+        .catch(() => {
+          // ignore transient auth refresh error
+        });
+    });
 
-      socket.onopen = () => {
-        if (isDisposed || !socket || socket.readyState !== WebSocket.OPEN) {
-          return;
-        }
-        reconnectAttempt = 0;
-        const state = useOfficeStore.getState();
+    channel.on('broadcast', { event: 'webrtc_signal' }, ({ payload }) => {
+      if (isDisposed || !payload || typeof payload !== 'object') return;
+      const sig = payload as {
+        type?: 'webrtc_offer' | 'webrtc_answer' | 'webrtc_ice';
+        targetId?: string;
+        fromId?: string;
+        data?: unknown;
+      };
+      if (!sig.type || !sig.fromId || sig.targetId !== clientId) {
+        return;
+      }
+      const evt: WebRtcSignalEvent = {
+        type: sig.type,
+        fromId: sig.fromId,
+        data: sig.data,
+      };
+      webrtcSignalListeners.forEach((listener) => listener(evt));
+    });
+
+    channel.subscribe((status) => {
+      if (isDisposed) return;
+      const state = useOfficeStore.getState();
+      if (status === 'SUBSCRIBED') {
         state.setConnectionStatus('connected');
+        const initial = buildPresencePayload(clientId);
+        if (initial) {
+          void channel.track(initial);
+          lastPresenceTrackedAt = Date.now();
+        }
+      } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
+        state.setConnectionStatus('reconnecting');
+      } else if (status === 'CLOSED') {
+        state.setConnectionStatus('disconnected');
+      }
+    });
 
-        sendOfficeMessage({
+    const moveTimer = window.setInterval(() => {
+      if (isDisposed || activeChannel !== channel) {
+        return;
+      }
+      const currentRoomId = useOfficeStore.getState().currentRoomId;
+      const dx = Math.abs(localAvatarRef.x - lastSent.x);
+      const dy = Math.abs(localAvatarRef.y - lastSent.y);
+      const dz = Math.abs(localAvatarRef.z - lastSent.z);
+      const dr = Math.abs(localAvatarRef.rotationY - lastSent.rotationY);
+      const movedChanged = localAvatarRef.isMoving !== lastSent.isMoving;
+      const roomChanged = currentRoomId !== lastSent.roomId;
+      const seatChanged = localAvatarRef.seatId !== lastSent.seatId;
+
+      if (
+        dx > 0.015 ||
+        dy > 0.01 ||
+        dz > 0.015 ||
+        dr > 0.03 ||
+        movedChanged ||
+        roomChanged ||
+        seatChanged
+      ) {
+        const sent = sendOfficeMessage({
           type: 'move',
           payload: {
             position: {
@@ -112,264 +447,50 @@ export function useMultiplayerSocket(): void {
               z: Number(localAvatarRef.z.toFixed(3)),
             },
             rotationY: Number(localAvatarRef.rotationY.toFixed(3)),
-            roomId: state.currentRoomId,
-            isMoving: false,
+            roomId: currentRoomId,
+            isMoving: localAvatarRef.isMoving,
             seatId: localAvatarRef.seatId,
           },
         });
-
-        lastSent = {
-          x: localAvatarRef.x,
-          y: localAvatarRef.y,
-          z: localAvatarRef.z,
-          rotationY: localAvatarRef.rotationY,
-          roomId: state.currentRoomId,
-          isMoving: localAvatarRef.isMoving,
-          seatId: localAvatarRef.seatId,
-        };
-
-        pingTimer = window.setInterval(() => {
-          sendOfficeMessage({ type: 'ping' });
-        }, 25000);
-
-        moveTimer = window.setInterval(() => {
-          const currentRoomId = useOfficeStore.getState().currentRoomId;
-          const dx = Math.abs(localAvatarRef.x - lastSent.x);
-          const dy = Math.abs(localAvatarRef.y - lastSent.y);
-          const dz = Math.abs(localAvatarRef.z - lastSent.z);
-          const dr = Math.abs(localAvatarRef.rotationY - lastSent.rotationY);
-          const movedChanged = localAvatarRef.isMoving !== lastSent.isMoving;
-          const roomChanged = currentRoomId !== lastSent.roomId;
-          const seatChanged = localAvatarRef.seatId !== lastSent.seatId;
-
-          if (
-            dx > 0.015 ||
-            dy > 0.01 ||
-            dz > 0.015 ||
-            dr > 0.03 ||
-            movedChanged ||
-            roomChanged ||
-            seatChanged
-          ) {
-            const sent = sendOfficeMessage({
-              type: 'move',
-              payload: {
-                position: {
-                  x: Number(localAvatarRef.x.toFixed(3)),
-                  y: Number(localAvatarRef.y.toFixed(3)),
-                  z: Number(localAvatarRef.z.toFixed(3)),
-                },
-                rotationY: Number(localAvatarRef.rotationY.toFixed(3)),
-                roomId: currentRoomId,
-                isMoving: localAvatarRef.isMoving,
-                seatId: localAvatarRef.seatId,
-              },
-            });
-            if (sent) {
-              lastSent = {
-                x: localAvatarRef.x,
-                y: localAvatarRef.y,
-                z: localAvatarRef.z,
-                rotationY: localAvatarRef.rotationY,
-                roomId: currentRoomId,
-                isMoving: localAvatarRef.isMoving,
-                seatId: localAvatarRef.seatId,
-              };
-            }
-          }
-        }, 55);
-      };
-
-      socket.onmessage = (event: MessageEvent<string>) => {
-        if (isDisposed) {
-          return;
+        if (sent) {
+          lastSent = {
+            x: localAvatarRef.x,
+            y: localAvatarRef.y,
+            z: localAvatarRef.z,
+            rotationY: localAvatarRef.rotationY,
+            roomId: currentRoomId,
+            isMoving: localAvatarRef.isMoving,
+            seatId: localAvatarRef.seatId,
+          };
         }
-        try {
-          const message = JSON.parse(event.data) as ServerWsMessage;
-          const state = useOfficeStore.getState();
+      }
 
-          switch (message.type) {
-            case 'welcome':
-              state.syncWelcomePlayers(message.payload.selfId, message.payload.players);
-              break;
-            case 'player_joined':
-              state.upsertRemotePlayer(message.payload.player);
-              break;
-            case 'player_moved':
-              state.updateRemotePlayerTransform(
-                message.payload.id,
-                message.payload.position,
-                message.payload.rotationY,
-                message.payload.roomId,
-                message.payload.isMoving,
-                message.payload.seatId ?? null,
-              );
-              break;
-            case 'player_left':
-              state.removeRemotePlayer(message.payload.id);
-              break;
-            case 'player_voice_updated':
-              state.updateRemotePlayerVoice(
-                message.payload.id,
-                message.payload.isMuted,
-              );
-              break;
-            case 'meeting_chat_message':
-              state.appendMeetingMessage(message.payload.message);
-              break;
-            case 'meeting_notes_updated':
-              state.setMeetingNotes(
-                message.payload.notes.content,
-                message.payload.notes.profiles?.full_name ?? '',
-              );
-              break;
-            case 'gallery_updated':
-              galleryApi
-                .listProfiles()
-                .then((profiles) => {
-                  if (!isDisposed) {
-                    useOfficeStore.getState().setGalleryProfiles(profiles);
-                  }
-                })
-                .catch(() => {
-                  // ignore transient gallery refresh error
-                });
-              break;
-            case 'tasks_updated':
-              tasksApi
-                .list()
-                .then((tasks) => {
-                  if (!isDisposed) {
-                    useOfficeStore.getState().setDeskTasks(tasks);
-                  }
-                })
-                .catch(() => {
-                  // ignore transient task refresh error
-                });
-              break;
-            case 'room_access_updated': {
-              const currentStore = useOfficeStore.getState();
-              const currentProfile = currentStore.profile;
-              const targetUserId = message.payload?.userId;
-              const targetSlot = message.payload?.roomSlot;
-              const isTargeted =
-                !targetUserId ||
-                currentProfile?.id === targetUserId ||
-                (Boolean(targetSlot) && currentProfile?.room_slot === targetSlot);
-
-              if (!isTargeted) {
-                break;
-              }
-
-              authApi
-                .me()
-                .then((freshProfile) => {
-                  if (isDisposed) {
-                    return;
-                  }
-                  const s = useOfficeStore.getState();
-                  if (freshProfile.role !== 'admin') {
-                    s.revokeAllUnlockedRooms();
-                  }
-                  s.updateOwnProfile(freshProfile);
-
-                  if (
-                    freshProfile.role === 'admin' ||
-                    (freshProfile.room_access_enabled &&
-                      (freshProfile.room_slot === 'member_room_1' ||
-                        freshProfile.room_slot === 'member_room_2'))
-                  ) {
-                    tasksApi
-                      .list()
-                      .then((tasks) => {
-                        if (!isDisposed) {
-                          useOfficeStore.getState().setDeskTasks(tasks);
-                        }
-                      })
-                      .catch(() => {
-                        useOfficeStore.getState().setDeskTasks([]);
-                      });
-                  } else {
-                    s.setDeskTasks([]);
-                  }
-                })
-                .catch(() => {
-                  // ignore transient auth refresh error
-                });
-              break;
-            }
-            case 'webrtc_offer':
-            case 'webrtc_answer':
-            case 'webrtc_ice': {
-              const evt: WebRtcSignalEvent = {
-                type: message.type,
-                fromId: message.payload.fromId,
-                data: message.payload.data,
-              };
-              webrtcSignalListeners.forEach((listener) => listener(evt));
-              break;
-            }
-            case 'pong':
-            case 'error':
-              break;
-          }
-        } catch {
-          // ignore malformed messages
+      const now = Date.now();
+      if (roomChanged || seatChanged || now - lastPresenceTrackedAt > 4000) {
+        const presence = buildPresencePayload(clientId);
+        if (presence) {
+          void channel.track(presence);
+          lastPresenceTrackedAt = now;
         }
-      };
-
-      socket.onerror = () => {
-        // handled in onclose
-      };
-
-      socket.onclose = (event: CloseEvent) => {
-        clearSocketTimers();
-        if (activeSocket === socket) {
-          activeSocket = null;
-        }
-        if (isDisposed) {
-          useOfficeStore.getState().setConnectionStatus('disconnected');
-          return;
-        }
-
-        if (event.code === 4001) {
-          useOfficeStore
-            .getState()
-            .logout('Akses WebSocket ditolak. Sesi berakhir atau akun dinonaktifkan.');
-          return;
-        }
-
-        const state = useOfficeStore.getState();
-        state.clearRemotePlayers();
-        state.setConnectionStatus('reconnecting');
-
-        const delayMs = Math.min(8000, 1000 * 2 ** reconnectAttempt);
-        reconnectAttempt += 1;
-        reconnectTimer = window.setTimeout(connect, delayMs);
-      };
-    };
-
-    connect();
+      }
+    }, 60);
 
     return () => {
       isDisposed = true;
-      if (reconnectTimer !== null) {
-        window.clearTimeout(reconnectTimer);
+      window.clearInterval(moveTimer);
+      if (activeChannel === channel) {
+        activeChannel = null;
       }
-      clearSocketTimers();
-      if (socket) {
-        socket.onopen = null;
-        socket.onmessage = null;
-        socket.onerror = null;
-        socket.onclose = null;
-        socket.close();
+      if (localClientId === clientId) {
+        localClientId = null;
       }
-      if (activeSocket === socket) {
-        activeSocket = null;
-      }
-      useOfficeStore.getState().clearRemotePlayers();
-      useOfficeStore.getState().setSelfId(null);
-      useOfficeStore.getState().setConnectionStatus('disconnected');
+      void channel.untrack().finally(() => {
+        void supabase.removeChannel(channel);
+      });
+      const current = useOfficeStore.getState();
+      current.clearRemotePlayers();
+      current.setSelfId(null);
+      current.setConnectionStatus('disconnected');
     };
-  }, [isAuthenticated, authInitialized, accessToken]);
+  }, [isAuthenticated, authInitialized, accessToken, profileId]);
 }

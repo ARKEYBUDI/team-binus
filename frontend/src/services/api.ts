@@ -1,3 +1,4 @@
+import { broadcastOfficeEvent } from '../hooks/useMultiplayerSocket.ts';
 import { useOfficeStore } from '../store/useOfficeStore.ts';
 import type {
   AdminUserRecord,
@@ -18,10 +19,7 @@ import type {
   UserRole,
   WorkspaceLink,
 } from '../types/office.ts';
-
-export const API_BASE_URL =
-  (import.meta.env.VITE_API_URL as string | undefined)?.trim().replace(/\/$/, '') ||
-  'http://127.0.0.1:8000';
+import { supabase, SYNTHETIC_EMAIL_DOMAIN } from './supabaseClient.ts';
 
 export class ApiError extends Error {
   status: number;
@@ -31,115 +29,199 @@ export class ApiError extends Error {
   }
 }
 
-async function parseErrorDetail(response: Response): Promise<string> {
-  try {
-    const data = (await response.json()) as { detail?: unknown };
-    if (typeof data.detail === 'string' && data.detail.trim()) {
-      return data.detail;
-    }
-  } catch {
-    // ignore JSON parse failure
+function validateHttpUrl(rawUrl: string | null | undefined): string | null {
+  if (rawUrl === undefined || rawUrl === null) {
+    return null;
   }
-  return `Request failed (${response.status})`;
+  const cleaned = rawUrl.trim();
+  if (!cleaned) {
+    return null;
+  }
+  try {
+    const parsed = new URL(cleaned);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      throw new ApiError(422, 'URL harus diawali http:// atau https://.');
+    }
+    return cleaned;
+  } catch (err) {
+    if (err instanceof ApiError) throw err;
+    throw new ApiError(422, 'Format URL tidak valid.');
+  }
 }
 
-async function requestWithAuth<T>(
-  path: string,
-  options: RequestInit = {},
-  retryOnUnauthorized = true,
-): Promise<T> {
-  const store = useOfficeStore.getState();
-  const headers = new Headers(options.headers);
-  if (store.accessToken) {
-    headers.set('Authorization', `Bearer ${store.accessToken}`);
-  }
-  if (!(options.body instanceof FormData) && !headers.has('Content-Type') && options.body) {
-    headers.set('Content-Type', 'application/json');
-  }
+function sanitizeFilename(name: string): string {
+  const base = name.split(/[\\/]/).pop() || 'file';
+  const cleaned = base.replace(/[^A-Za-z0-9._-]+/g, '_').replace(/^[._]+|[._]+$/g, '');
+  return cleaned || 'document.bin';
+}
 
-  const response = await fetch(`${API_BASE_URL}${path}`, {
-    ...options,
-    headers,
-  });
-
-  if (response.status === 401 && retryOnUnauthorized && store.refreshToken) {
-    const refreshed = await tryRefreshSession(store.refreshToken);
-    if (refreshed) {
-      return requestWithAuth<T>(path, options, false);
+async function parseEdgeFunctionError(
+  error: unknown,
+  fallback: string,
+): Promise<ApiError> {
+  if (error && typeof error === 'object') {
+    const errObj = error as { message?: string; context?: unknown };
+    if (errObj.context instanceof Response) {
+      const status = errObj.context.status || 400;
+      try {
+        const body = (await errObj.context.clone().json()) as {
+          detail?: unknown;
+          message?: unknown;
+          error?: unknown;
+        };
+        const msg =
+          (typeof body.detail === 'string' && body.detail) ||
+          (typeof body.message === 'string' && body.message) ||
+          (typeof body.error === 'string' && body.error) ||
+          errObj.message ||
+          fallback;
+        if (status === 401) {
+          useOfficeStore.getState().logout('Sesi login telah berakhir. Silakan masuk kembali.');
+        }
+        return new ApiError(status, msg);
+      } catch {
+        return new ApiError(status, errObj.message || fallback);
+      }
     }
+    if (typeof errObj.message === 'string' && errObj.message.trim()) {
+      return new ApiError(400, errObj.message);
+    }
+  }
+  return new ApiError(500, fallback);
+}
+
+function handlePostgrestError(
+  error: { message: string; code?: string } | null,
+  fallback: string,
+): never {
+  const msg = error?.message || fallback;
+  if (
+    msg.toLowerCase().includes('jwt') ||
+    msg.toLowerCase().includes('not authenticated') ||
+    error?.code === 'PGRST301'
+  ) {
     useOfficeStore.getState().logout('Sesi login telah berakhir. Silakan masuk kembali.');
     throw new ApiError(401, 'Session expired.');
   }
-
-  if (!response.ok) {
-    const detail = await parseErrorDetail(response);
-    if (response.status === 403 && detail.toLowerCase().includes('deactivated')) {
-      useOfficeStore.getState().logout(detail);
-    }
-    throw new ApiError(response.status, detail);
-  }
-
-  if (response.status === 204) {
-    return undefined as T;
-  }
-  return (await response.json()) as T;
+  throw new ApiError(400, msg);
 }
 
-async function tryRefreshSession(refreshToken: string): Promise<boolean> {
-  try {
-    const response = await fetch(`${API_BASE_URL}/api/auth/refresh`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ refresh_token: refreshToken }),
-    });
-    if (!response.ok) {
-      return false;
-    }
-    const session = (await response.json()) as AuthSession;
-    useOfficeStore.getState().setSession(session);
-    return true;
-  } catch {
-    return false;
+async function getCurrentUserId(): Promise<string> {
+  const storeProfileId = useOfficeStore.getState().profile?.id;
+  if (storeProfileId) {
+    return storeProfileId;
   }
+  const { data, error } = await supabase.auth.getUser();
+  if (error || !data.user) {
+    throw new ApiError(401, 'Sesi login tidak valid.');
+  }
+  return data.user.id;
 }
+
+const TASK_SELECT =
+  '*, assignee:profiles!desk_tasks_assignee_id_fkey(id,full_name,username,division,avatar_color), assigner:profiles!desk_tasks_assigned_by_fkey(id,full_name,username)';
 
 export const authApi = {
   async login(username: string, password: string): Promise<AuthSession> {
-    const response = await fetch(`${API_BASE_URL}/api/auth/login`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ username, password }),
+    const cleaned = username.trim().toLowerCase();
+    const email = `${cleaned}@${SYNTHETIC_EMAIL_DOMAIN}`;
+
+    const { data, error } = await supabase.auth.signInWithPassword({
+      email,
+      password,
     });
-    if (!response.ok) {
-      const detail = await parseErrorDetail(response);
-      throw new ApiError(response.status, detail);
+
+    if (error || !data.session || !data.user) {
+      throw new ApiError(401, error?.message || 'Username atau password salah.');
     }
-    return (await response.json()) as AuthSession;
+
+    const { data: profile, error: profError } = await supabase
+      .from('profiles')
+      .select('*')
+      .eq('id', data.user.id)
+      .maybeSingle();
+
+    if (profError || !profile) {
+      await supabase.auth.signOut();
+      throw new ApiError(403, 'Profil pengguna tidak ditemukan.');
+    }
+
+    if (!profile.is_active) {
+      await supabase.auth.signOut();
+      throw new ApiError(403, 'Account has been deactivated by an administrator.');
+    }
+
+    return {
+      access_token: data.session.access_token,
+      refresh_token: data.session.refresh_token,
+      expires_in: data.session.expires_in ?? 3600,
+      profile: profile as UserProfile,
+    };
   },
 
-  me(): Promise<UserProfile> {
-    return requestWithAuth<UserProfile>('/api/auth/me');
+  async me(): Promise<UserProfile> {
+    const { data: sessionData, error: sessionErr } = await supabase.auth.getSession();
+    if (sessionErr || !sessionData.session) {
+      throw new ApiError(401, 'Session expired.');
+    }
+
+    const { data: userData, error: userErr } = await supabase.auth.getUser();
+    if (userErr || !userData.user) {
+      throw new ApiError(401, 'Session expired.');
+    }
+
+    const { data: profile, error: profError } = await supabase
+      .from('profiles')
+      .select('*')
+      .eq('id', userData.user.id)
+      .maybeSingle();
+
+    if (profError || !profile || !profile.is_active) {
+      await supabase.auth.signOut();
+      useOfficeStore
+        .getState()
+        .logout('Account has been deactivated by an administrator.');
+      throw new ApiError(403, 'Account has been deactivated by an administrator.');
+    }
+
+    useOfficeStore.getState().setSession({
+      access_token: sessionData.session.access_token,
+      refresh_token: sessionData.session.refresh_token,
+      expires_in: sessionData.session.expires_in ?? 3600,
+      profile: profile as UserProfile,
+    });
+
+    return profile as UserProfile;
   },
 };
 
 export const roomsApi = {
-  unlock(
+  async unlock(
     roomSlot: RoomSlot,
     accessKey: string,
   ): Promise<{ room_slot: RoomSlot; unlocked: boolean }> {
-    return requestWithAuth<{ room_slot: RoomSlot; unlocked: boolean }>('/api/rooms/unlock', {
-      method: 'POST',
-      body: JSON.stringify({ room_slot: roomSlot, access_key: accessKey }),
+    const { data, error } = await supabase.functions.invoke('room-unlock', {
+      body: { room_slot: roomSlot, access_key: accessKey },
     });
+    if (error) {
+      throw await parseEdgeFunctionError(error, 'Kunci akses ruangan tidak valid.');
+    }
+    return data as { room_slot: RoomSlot; unlocked: boolean };
   },
 };
 
 export const adminApi = {
-  listUsers(): Promise<AdminUserRecord[]> {
-    return requestWithAuth<AdminUserRecord[]>('/api/admin/users');
+  async listUsers(): Promise<AdminUserRecord[]> {
+    const { data, error } = await supabase.functions.invoke('admin-users', {
+      body: { action: 'list' },
+    });
+    if (error) {
+      throw await parseEdgeFunctionError(error, 'Gagal memuat daftar pengguna.');
+    }
+    return data as AdminUserRecord[];
   },
 
-  createUser(payload: {
+  async createUser(payload: {
     username: string;
     password: string;
     full_name: string;
@@ -150,13 +232,22 @@ export const adminApi = {
     room_access_enabled?: boolean;
     room_access_key?: string;
   }): Promise<AdminUserRecord> {
-    return requestWithAuth<AdminUserRecord>('/api/admin/users', {
-      method: 'POST',
-      body: JSON.stringify(payload),
+    const { data, error } = await supabase.functions.invoke('admin-users', {
+      body: { action: 'create', ...payload },
     });
+    if (error) {
+      throw await parseEdgeFunctionError(error, 'Gagal membuat akun baru.');
+    }
+    const created = data as AdminUserRecord;
+    broadcastOfficeEvent('gallery_updated');
+    broadcastOfficeEvent('room_access_updated', {
+      userId: created.id,
+      roomSlot: created.room_slot,
+    });
+    return created;
   },
 
-  updateUser(
+  async updateUser(
     userId: string,
     payload: Partial<{
       full_name: string;
@@ -169,98 +260,157 @@ export const adminApi = {
       is_active: boolean;
     }>,
   ): Promise<AdminUserRecord> {
-    return requestWithAuth<AdminUserRecord>(`/api/admin/users/${encodeURIComponent(userId)}`, {
-      method: 'PATCH',
-      body: JSON.stringify(payload),
+    const { data, error } = await supabase.functions.invoke('admin-users', {
+      body: { action: 'update', user_id: userId, ...payload },
     });
+    if (error) {
+      throw await parseEdgeFunctionError(error, 'Gagal memperbarui akun.');
+    }
+    const updated = data as AdminUserRecord;
+    broadcastOfficeEvent('gallery_updated');
+    broadcastOfficeEvent('room_access_updated', {
+      userId,
+      roomSlot: updated.room_slot,
+    });
+    return updated;
   },
 
-  resetPassword(userId: string, password: string): Promise<{ status: string }> {
-    return requestWithAuth<{ status: string }>(
-      `/api/admin/users/${encodeURIComponent(userId)}/reset-password`,
-      {
-        method: 'POST',
-        body: JSON.stringify({ password }),
-      },
-    );
+  async resetPassword(userId: string, password: string): Promise<{ status: string }> {
+    const { data, error } = await supabase.functions.invoke('admin-users', {
+      body: { action: 'reset_password', user_id: userId, password },
+    });
+    if (error) {
+      throw await parseEdgeFunctionError(error, 'Gagal mereset password.');
+    }
+    return data as { status: string };
   },
 
-  uploadAvatar(userId: string, file: File): Promise<UserProfile> {
+  async uploadAvatar(userId: string, file: File): Promise<UserProfile> {
     const formData = new FormData();
+    formData.append('action', 'upload_avatar');
+    formData.append('user_id', userId);
     formData.append('file', file);
-    return requestWithAuth<UserProfile>(
-      `/api/admin/users/${encodeURIComponent(userId)}/avatar`,
-      {
-        method: 'POST',
-        body: formData,
-      },
-    );
+    const { data, error } = await supabase.functions.invoke('admin-users', {
+      body: formData,
+    });
+    if (error) {
+      throw await parseEdgeFunctionError(error, 'Gagal mengunggah foto profil.');
+    }
+    broadcastOfficeEvent('gallery_updated');
+    return data as UserProfile;
   },
 };
 
 export const galleryApi = {
-  listProfiles(): Promise<UserProfile[]> {
-    return requestWithAuth<UserProfile[]>('/api/gallery/profiles');
+  async listProfiles(): Promise<UserProfile[]> {
+    const { data, error } = await supabase
+      .from('profiles')
+      .select('*')
+      .eq('is_active', true)
+      .order('full_name', { ascending: true });
+    if (error) handlePostgrestError(error, 'Gagal memuat galeri profil tim.');
+    return (data ?? []) as UserProfile[];
   },
 };
 
 export const linksApi = {
-  list(provider?: LinkProvider | 'all', search?: string): Promise<WorkspaceLink[]> {
-    const params = new URLSearchParams();
-    if (provider && provider !== 'all') params.set('provider', provider);
-    if (search && search.trim()) params.set('search', search.trim());
-    const qs = params.toString();
-    return requestWithAuth<WorkspaceLink[]>(`/api/links${qs ? `?${qs}` : ''}`);
+  async list(provider?: LinkProvider | 'all', search?: string): Promise<WorkspaceLink[]> {
+    let query = supabase
+      .from('workspace_links')
+      .select('*, profiles(full_name, username)')
+      .order('created_at', { ascending: false });
+
+    if (provider && provider !== 'all') {
+      query = query.eq('provider', provider);
+    }
+
+    const { data, error } = await query;
+    if (error) handlePostgrestError(error, 'Gagal memuat daftar tautan.');
+
+    let rows = (data ?? []) as WorkspaceLink[];
+    if (search && search.trim()) {
+      const q = search.trim().toLowerCase();
+      rows = rows.filter(
+        (r) =>
+          r.title.toLowerCase().includes(q) ||
+          r.category.toLowerCase().includes(q) ||
+          r.url.toLowerCase().includes(q),
+      );
+    }
+    return rows;
   },
 
-  create(payload: {
+  async create(payload: {
     title: string;
     url: string;
     provider: LinkProvider;
     category: string;
   }): Promise<WorkspaceLink> {
-    return requestWithAuth<WorkspaceLink>('/api/links', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    });
+    const cleanUrl = validateHttpUrl(payload.url);
+    if (!cleanUrl) {
+      throw new ApiError(422, 'URL wajib diisi.');
+    }
+    const userId = await getCurrentUserId();
+    const { data, error } = await supabase
+      .from('workspace_links')
+      .insert({
+        title: payload.title.trim(),
+        url: cleanUrl,
+        provider: payload.provider,
+        category: payload.category.trim() || 'General',
+        uploaded_by: userId,
+      })
+      .select('*, profiles(full_name, username)')
+      .single();
+
+    if (error) handlePostgrestError(error, 'Gagal menambahkan tautan.');
+    return data as WorkspaceLink;
   },
 
-  remove(linkId: string): Promise<{ status: string }> {
-    return requestWithAuth<{ status: string }>(`/api/links/${encodeURIComponent(linkId)}`, {
-      method: 'DELETE',
-    });
+  async remove(linkId: string): Promise<{ status: string }> {
+    const { error } = await supabase.from('workspace_links').delete().eq('id', linkId);
+    if (error) handlePostgrestError(error, 'Gagal menghapus tautan.');
+    return { status: 'deleted' };
   },
 };
 
 export const filesApi = {
-  list(): Promise<StorageFileItem[]> {
-    return requestWithAuth<StorageFileItem[]>('/api/files');
+  async list(): Promise<StorageFileItem[]> {
+    const { data, error } = await supabase.storage.from('workspace-files').list('', {
+      limit: 100,
+      offset: 0,
+      sortBy: { column: 'created_at', order: 'desc' },
+    });
+    if (error) throw new ApiError(400, error.message);
+    return (data ?? []).filter(
+      (item) => Boolean(item.name && item.id),
+    ) as unknown as StorageFileItem[];
   },
 
-  upload(file: File): Promise<unknown> {
-    const formData = new FormData();
-    formData.append('file', file);
-    return requestWithAuth<unknown>('/api/files/upload', {
-      method: 'POST',
-      body: formData,
-    });
+  async upload(file: File): Promise<unknown> {
+    if (file.size > 15 * 1024 * 1024) {
+      throw new ApiError(413, 'Ukuran file maksimal 15MB.');
+    }
+    const cleanName = sanitizeFilename(file.name);
+    const objectName = `${Date.now()}_${cleanName}`;
+    const { data, error } = await supabase.storage
+      .from('workspace-files')
+      .upload(objectName, file, {
+        contentType: file.type || 'application/octet-stream',
+        upsert: true,
+      });
+    if (error) throw new ApiError(400, error.message);
+    return { name: objectName, path: data.path };
   },
 
   async download(fileName: string): Promise<void> {
-    const store = useOfficeStore.getState();
-    const response = await fetch(
-      `${API_BASE_URL}/api/files/download/${encodeURIComponent(fileName)}`,
-      {
-        headers: {
-          Authorization: `Bearer ${store.accessToken ?? ''}`,
-        },
-      },
-    );
-    if (!response.ok) {
-      throw new ApiError(response.status, await parseErrorDetail(response));
+    const { data, error } = await supabase.storage
+      .from('workspace-files')
+      .download(fileName);
+    if (error || !data) {
+      throw new ApiError(400, error?.message || 'Gagal mengunduh file.');
     }
-    const blob = await response.blob();
-    const objectUrl = window.URL.createObjectURL(blob);
+    const objectUrl = window.URL.createObjectURL(data);
     const link = document.createElement('a');
     link.href = objectUrl;
     link.download = fileName;
@@ -270,19 +420,25 @@ export const filesApi = {
     window.URL.revokeObjectURL(objectUrl);
   },
 
-  remove(fileName: string): Promise<{ status: string }> {
-    return requestWithAuth<{ status: string }>(`/api/files/${encodeURIComponent(fileName)}`, {
-      method: 'DELETE',
-    });
+  async remove(fileName: string): Promise<{ status: string }> {
+    const { error } = await supabase.storage.from('workspace-files').remove([fileName]);
+    if (error) throw new ApiError(400, error.message);
+    return { status: 'deleted' };
   },
 };
 
 export const materialsApi = {
-  list(labType: LabType): Promise<LabMaterial[]> {
-    return requestWithAuth<LabMaterial[]>(`/api/materials?lab_type=${labType}`);
+  async list(labType: LabType): Promise<LabMaterial[]> {
+    const { data, error } = await supabase
+      .from('lab_materials')
+      .select('*, profiles(full_name, username)')
+      .eq('lab_type', labType)
+      .order('updated_at', { ascending: false });
+    if (error) handlePostgrestError(error, 'Gagal memuat materi lab.');
+    return (data ?? []) as LabMaterial[];
   },
 
-  create(payload: {
+  async create(payload: {
     lab_type: LabType;
     title: string;
     description: string;
@@ -290,13 +446,26 @@ export const materialsApi = {
     resource_url?: string | null;
     difficulty: DifficultyLevel;
   }): Promise<LabMaterial> {
-    return requestWithAuth<LabMaterial>('/api/materials', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    });
+    const cleanUrl = validateHttpUrl(payload.resource_url);
+    const userId = await getCurrentUserId();
+    const { data, error } = await supabase
+      .from('lab_materials')
+      .insert({
+        lab_type: payload.lab_type,
+        title: payload.title.trim(),
+        description: payload.description.trim(),
+        content_markdown: payload.content_markdown,
+        resource_url: cleanUrl,
+        difficulty: payload.difficulty,
+        created_by: userId,
+      })
+      .select('*, profiles(full_name, username)')
+      .single();
+    if (error) handlePostgrestError(error, 'Gagal membuat materi.');
+    return data as LabMaterial;
   },
 
-  update(
+  async update(
     materialId: string,
     payload: Partial<{
       title: string;
@@ -306,54 +475,123 @@ export const materialsApi = {
       difficulty: DifficultyLevel;
     }>,
   ): Promise<LabMaterial> {
-    return requestWithAuth<LabMaterial>(
-      `/api/materials/${encodeURIComponent(materialId)}`,
-      {
-        method: 'PATCH',
-        body: JSON.stringify(payload),
-      },
-    );
+    const updates: Record<string, unknown> = { ...payload };
+    if ('resource_url' in payload) {
+      updates.resource_url = validateHttpUrl(payload.resource_url);
+    }
+    const { data, error } = await supabase
+      .from('lab_materials')
+      .update(updates)
+      .eq('id', materialId)
+      .select('*, profiles(full_name, username)')
+      .single();
+    if (error) handlePostgrestError(error, 'Gagal memperbarui materi.');
+    return data as LabMaterial;
   },
 
-  remove(materialId: string): Promise<{ status: string }> {
-    return requestWithAuth<{ status: string }>(
-      `/api/materials/${encodeURIComponent(materialId)}`,
-      { method: 'DELETE' },
-    );
+  async remove(materialId: string): Promise<{ status: string }> {
+    const { error } = await supabase.from('lab_materials').delete().eq('id', materialId);
+    if (error) handlePostgrestError(error, 'Gagal menghapus materi.');
+    return { status: 'deleted' };
   },
 };
 
 export const meetingApi = {
-  listMessages(): Promise<MeetingMessage[]> {
-    return requestWithAuth<MeetingMessage[]>('/api/meeting/messages');
+  async listMessages(): Promise<MeetingMessage[]> {
+    const { data, error } = await supabase
+      .from('meeting_messages')
+      .select('*, profiles(full_name, username, avatar_color)')
+      .eq('room_id', 'meeting')
+      .order('created_at', { ascending: true })
+      .limit(80);
+    if (error) handlePostgrestError(error, 'Gagal memuat pesan meeting.');
+    return (data ?? []) as MeetingMessage[];
   },
 
-  postMessage(content: string): Promise<MeetingMessage> {
-    return requestWithAuth<MeetingMessage>('/api/meeting/messages', {
-      method: 'POST',
-      body: JSON.stringify({ content }),
-    });
+  async postMessage(content: string): Promise<MeetingMessage> {
+    const userId = await getCurrentUserId();
+    const { data, error } = await supabase
+      .from('meeting_messages')
+      .insert({
+        room_id: 'meeting',
+        sender_id: userId,
+        content: content.trim(),
+      })
+      .select('*, profiles(full_name, username, avatar_color)')
+      .single();
+    if (error) handlePostgrestError(error, 'Gagal mengirim pesan meeting.');
+    return data as MeetingMessage;
   },
 
-  getNotes(): Promise<MeetingNotes> {
-    return requestWithAuth<MeetingNotes>('/api/meeting/notes');
+  async getNotes(): Promise<MeetingNotes> {
+    const { data, error } = await supabase
+      .from('meeting_notes')
+      .select('*, profiles(full_name, username)')
+      .eq('room_id', 'meeting')
+      .maybeSingle();
+    if (error) handlePostgrestError(error, 'Gagal memuat catatan meeting.');
+    return (
+      (data as MeetingNotes | null) ?? {
+        room_id: 'meeting',
+        content: '',
+      }
+    );
   },
 
-  saveNotes(content: string): Promise<MeetingNotes> {
-    return requestWithAuth<MeetingNotes>('/api/meeting/notes', {
-      method: 'PUT',
-      body: JSON.stringify({ content }),
-    });
+  async saveNotes(content: string): Promise<MeetingNotes> {
+    const userId = await getCurrentUserId();
+    const { data, error } = await supabase
+      .from('meeting_notes')
+      .upsert(
+        {
+          room_id: 'meeting',
+          sender_id: userId,
+          content,
+        },
+        { onConflict: 'room_id' },
+      )
+      .select('*, profiles(full_name, username)')
+      .single();
+    if (error) handlePostgrestError(error, 'Gagal menyimpan catatan meeting.');
+    const saved = data as MeetingNotes;
+    broadcastOfficeEvent('meeting_notes_updated', { notes: saved });
+    return saved;
   },
 };
 
 export const tasksApi = {
-  list(roomSlot?: MemberRoomSlot): Promise<DeskTask[]> {
-    const qs = roomSlot ? `?room_slot=${roomSlot}` : '';
-    return requestWithAuth<DeskTask[]>(`/api/tasks${qs}`);
+  async list(roomSlot?: MemberRoomSlot): Promise<DeskTask[]> {
+    const profile = useOfficeStore.getState().profile;
+    if (profile && profile.role !== 'admin') {
+      if (
+        !profile.room_access_enabled ||
+        (profile.room_slot !== 'member_room_1' && profile.room_slot !== 'member_room_2')
+      ) {
+        throw new ApiError(
+          403,
+          'Izin akses ruang kerja dan tugas Anda sedang dinonaktifkan oleh admin.',
+        );
+      }
+      if (roomSlot && roomSlot !== profile.room_slot) {
+        throw new ApiError(403, 'Anda hanya dapat mengakses tugas di ruangan Anda sendiri.');
+      }
+    }
+
+    let query = supabase
+      .from('desk_tasks')
+      .select(TASK_SELECT)
+      .order('created_at', { ascending: false });
+
+    if (roomSlot) {
+      query = query.eq('room_slot', roomSlot);
+    }
+
+    const { data, error } = await query;
+    if (error) handlePostgrestError(error, 'Gagal memuat daftar tugas meja.');
+    return (data ?? []) as DeskTask[];
   },
 
-  create(payload: {
+  async create(payload: {
     assignee_id: string;
     room_slot: MemberRoomSlot;
     title: string;
@@ -361,13 +599,26 @@ export const tasksApi = {
     priority: TaskPriority;
     due_date?: string | null;
   }): Promise<DeskTask> {
-    return requestWithAuth<DeskTask>('/api/tasks', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    });
+    const userId = await getCurrentUserId();
+    const { data, error } = await supabase
+      .from('desk_tasks')
+      .insert({
+        assignee_id: payload.assignee_id,
+        assigned_by: userId,
+        room_slot: payload.room_slot,
+        title: payload.title.trim(),
+        description: payload.description.trim(),
+        priority: payload.priority,
+        due_date: payload.due_date?.trim() || null,
+      })
+      .select(TASK_SELECT)
+      .single();
+    if (error) handlePostgrestError(error, 'Gagal membuat tugas meja.');
+    broadcastOfficeEvent('tasks_updated');
+    return data as DeskTask;
   },
 
-  update(
+  async update(
     taskId: string,
     payload: Partial<{
       assignee_id: string;
@@ -380,15 +631,21 @@ export const tasksApi = {
       member_note: string | null;
     }>,
   ): Promise<DeskTask> {
-    return requestWithAuth<DeskTask>(`/api/tasks/${encodeURIComponent(taskId)}`, {
-      method: 'PATCH',
-      body: JSON.stringify(payload),
-    });
+    const { data, error } = await supabase
+      .from('desk_tasks')
+      .update(payload)
+      .eq('id', taskId)
+      .select(TASK_SELECT)
+      .single();
+    if (error) handlePostgrestError(error, 'Gagal memperbarui tugas meja.');
+    broadcastOfficeEvent('tasks_updated');
+    return data as DeskTask;
   },
 
-  remove(taskId: string): Promise<{ status: string }> {
-    return requestWithAuth<{ status: string }>(`/api/tasks/${encodeURIComponent(taskId)}`, {
-      method: 'DELETE',
-    });
+  async remove(taskId: string): Promise<{ status: string }> {
+    const { error } = await supabase.from('desk_tasks').delete().eq('id', taskId);
+    if (error) handlePostgrestError(error, 'Gagal menghapus tugas meja.');
+    broadcastOfficeEvent('tasks_updated');
+    return { status: 'deleted' };
   },
 };
