@@ -21,10 +21,14 @@ SUPABASE_JWKS_URL = os.getenv(
 SUPABASE_ANON_KEY = SUPABASE_PUBLISHABLE_KEY
 SUPABASE_SERVICE_ROLE_KEY = SUPABASE_SECRET_KEY
 
-FRONTEND_ORIGIN = os.getenv("FRONTEND_ORIGIN", "http://localhost:5173").strip().rstrip("/")
+_raw_origins = os.getenv("FRONTEND_ORIGIN", "http://localhost:5173")
+ALLOWED_ORIGINS = [
+    origin.strip().rstrip("/")
+    for origin in _raw_origins.split(",")
+    if origin.strip()
+] or ["http://localhost:5173"]
+FRONTEND_ORIGIN = ALLOWED_ORIGINS[0]
 SYNTHETIC_EMAIL_DOMAIN = os.getenv("SYNTHETIC_EMAIL_DOMAIN", "team.local").strip()
-
-ALLOWED_ORIGINS = [FRONTEND_ORIGIN] if FRONTEND_ORIGIN else ["http://localhost:5173"]
 
 
 def is_supabase_configured() -> bool:

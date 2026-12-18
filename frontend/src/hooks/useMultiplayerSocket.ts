@@ -1,10 +1,23 @@
 import { useEffect } from 'react';
-import { authApi, galleryApi, tasksApi } from '../services/api.ts';
+import { API_BASE_URL, authApi, galleryApi, tasksApi } from '../services/api.ts';
 import { localAvatarRef, useOfficeStore } from '../store/useOfficeStore.ts';
 import type { ClientWsMessage, RoomId, ServerWsMessage } from '../types/office.ts';
 
-const DEFAULT_WS_URL =
-  (import.meta.env.VITE_WS_URL as string | undefined) ?? 'ws://127.0.0.1:8000/ws';
+function resolveDefaultWsUrl(): string {
+  const explicit = (import.meta.env.VITE_WS_URL as string | undefined)?.trim();
+  if (explicit) {
+    return explicit;
+  }
+  if (API_BASE_URL.startsWith('https://')) {
+    return `wss://${API_BASE_URL.slice('https://'.length)}/ws`;
+  }
+  if (API_BASE_URL.startsWith('http://')) {
+    return `ws://${API_BASE_URL.slice('http://'.length)}/ws`;
+  }
+  return 'ws://127.0.0.1:8000/ws';
+}
+
+const DEFAULT_WS_URL = resolveDefaultWsUrl();
 
 let activeSocket: WebSocket | null = null;
 

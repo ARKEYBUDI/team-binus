@@ -20,7 +20,7 @@ import type {
 } from '../types/office.ts';
 
 export const API_BASE_URL =
-  (import.meta.env.VITE_API_URL as string | undefined)?.replace(/\/$/, '') ??
+  (import.meta.env.VITE_API_URL as string | undefined)?.trim().replace(/\/$/, '') ||
   'http://127.0.0.1:8000';
 
 export class ApiError extends Error {
