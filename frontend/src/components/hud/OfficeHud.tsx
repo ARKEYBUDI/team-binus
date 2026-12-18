@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   Armchair,
   Briefcase,
@@ -293,6 +293,25 @@ export function OfficeHud() {
   const standUpFromChair = useOfficeStore((state) => state.standUpFromChair);
   const logout = useOfficeStore((state) => state.logout);
 
+  const [cameraSwitchNotice, setCameraSwitchNotice] = useState<string | null>(null);
+  const mountedCameraRef = useRef(false);
+
+  useEffect(() => {
+    if (!mountedCameraRef.current) {
+      mountedCameraRef.current = true;
+      return;
+    }
+    setCameraSwitchNotice(
+      cameraMode === 'fpp'
+        ? 'Mode Kamera: First Person (FPP)'
+        : 'Mode Kamera: Third Person (TPP)',
+    );
+    const timer = window.setTimeout(() => {
+      setCameraSwitchNotice(null);
+    }, 1800);
+    return () => window.clearTimeout(timer);
+  }, [cameraMode]);
+
   if (!isAuthenticated || !profile) {
     return null;
   }
@@ -341,6 +360,14 @@ export function OfficeHud() {
           aria-hidden="true"
           className="pointer-events-none fixed left-1/2 top-1/2 z-10 h-1.5 w-1.5 -translate-x-1/2 -translate-y-1/2 rounded-full bg-[#F4F4F5]/75 ring-1 ring-[#18181B]/70"
         />
+      )}
+
+      {/* Camera Switch Status Toast */}
+      {cameraSwitchNotice && (
+        <div className="pointer-events-none fixed left-1/2 top-16 z-30 flex -translate-x-1/2 items-center gap-2 rounded-lg border border-[#3F7D58] bg-[#18181B]/95 px-3.5 py-1.5 text-xs font-medium text-[#F4F4F5] shadow-xl">
+          <Eye className="h-3.5 w-3.5 text-[#529970]" aria-hidden="true" />
+          <span>{cameraSwitchNotice}</span>
+        </div>
       )}
 
       {/* Top Bar */}
@@ -442,9 +469,15 @@ export function OfficeHud() {
 
           <button
             type="button"
-            onClick={toggleCameraMode}
+            onClick={() => {
+              if (cameraMode === 'tpp') {
+                localAvatarRef.lookYaw = localAvatarRef.rotationY;
+                localAvatarRef.lookPitch = -0.04;
+              }
+              toggleCameraMode();
+            }}
             aria-label={cameraMode === 'fpp' ? 'Ganti ke 3rd Person' : 'Ganti ke First Person (FPP)'}
-            title="Tekan V untuk mengganti mode kamera"
+            title="Tekan Q untuk mengganti mode kamera (FPP / TPP)"
             className={`flex h-9 items-center gap-1.5 rounded-lg border px-3 text-xs font-medium shadow-lg transition-colors ${
               cameraMode === 'fpp'
                 ? 'border-[#3F7D58] bg-[#202024] text-[#F4F4F5]'
@@ -452,7 +485,7 @@ export function OfficeHud() {
             }`}
           >
             <Eye className="h-3.5 w-3.5 text-[#529970]" aria-hidden="true" />
-            <span>{cameraMode === 'fpp' ? 'FPP' : '3rd'}</span>
+            <span>{cameraMode === 'fpp' ? 'FPP (Q)' : 'TPP (Q)'}</span>
           </button>
 
           <button
@@ -587,11 +620,11 @@ export function OfficeHud() {
               {cameraMode === 'fpp' ? (
                 <span>
                   {isPointerLocked
-                    ? 'Mouse Lihat Sekeliling · ESC Lepas Kursor · V Ganti Kamera'
-                    : 'Tahan & Geser Mouse / Klik 2x Lihat Sekeliling · V Ganti Kamera'}
+                    ? 'Mouse Lihat Sekeliling · ESC Lepas Kursor · Q Ganti FPP/TPP'
+                    : 'Tahan & Geser Mouse / Klik 2x Lihat Sekeliling · Q Ganti FPP/TPP'}
                 </span>
               ) : (
-                <span>Scroll Zoom · V Ganti ke FPP</span>
+                <span>Scroll Zoom · Q Ganti ke FPP</span>
               )}
             </div>
           )}

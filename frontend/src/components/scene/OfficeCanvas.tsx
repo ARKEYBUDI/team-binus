@@ -127,10 +127,10 @@ export function OfficeCanvas() {
     }
   }, [isAuthenticated, activeModal, cameraMode]);
 
-  // Keyboard shortcut: V to switch FPP / 3rd-person camera
+  // Keyboard shortcut: Q to switch FPP / TPP camera
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.code !== 'KeyV' || event.repeat) {
+      if (event.code !== 'KeyQ' || event.repeat) {
         return;
       }
       const target = event.target;
@@ -147,6 +147,10 @@ export function OfficeCanvas() {
       if (!s.isAuthenticated || s.activeModal !== null) {
         return;
       }
+      if (s.cameraMode === 'tpp') {
+        localAvatarRef.lookYaw = localAvatarRef.rotationY;
+        localAvatarRef.lookPitch = -0.04;
+      }
       toggleCameraMode();
     };
     window.addEventListener('keydown', handleKeyDown);
@@ -154,7 +158,12 @@ export function OfficeCanvas() {
   }, [toggleCameraMode]);
 
   return (
-    <div ref={containerRef} className="h-full w-full cursor-grab select-none active:cursor-grabbing">
+    <div
+      ref={containerRef}
+      className={`h-full w-full select-none ${
+        cameraMode === 'fpp' ? 'cursor-grab active:cursor-grabbing' : ''
+      }`}
+    >
       <Canvas
         shadows
         dpr={[1, 2]}
