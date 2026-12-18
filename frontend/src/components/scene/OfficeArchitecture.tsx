@@ -1,7 +1,10 @@
-import { ROOMS, WALL_SEGMENTS } from '../../config/officeLayout.ts';
+import { ROOMS, WALL_HEIGHT, WALL_SEGMENTS } from '../../config/officeLayout.ts';
+import { useOfficeStore } from '../../store/useOfficeStore.ts';
 
 export function OfficeArchitecture() {
+  const cameraMode = useOfficeStore((state) => state.cameraMode);
   const specializedRooms = ROOMS.filter((room) => room.id !== 'lobby');
+  const isFpp = cameraMode === 'fpp';
 
   return (
     <group>
@@ -139,11 +142,13 @@ export function OfficeArchitecture() {
           );
         }
 
-        const capY = wall.position[1] + wall.size[1] / 2 + 0.03;
+        const wallHeight = wall.isCutaway && isFpp ? WALL_HEIGHT : wall.size[1];
+        const wallY = wall.isCutaway && isFpp ? WALL_HEIGHT / 2 : wall.position[1];
+        const capY = wallY + wallHeight / 2 + 0.03;
         return (
           <group key={wall.id}>
-            <mesh position={wall.position} castShadow receiveShadow>
-              <boxGeometry args={wall.size} />
+            <mesh position={[wall.position[0], wallY, wall.position[2]]} castShadow receiveShadow>
+              <boxGeometry args={[wall.size[0], wallHeight, wall.size[2]]} />
               <meshStandardMaterial color="#E8E5DF" roughness={0.82} />
             </mesh>
             <mesh position={[wall.position[0], capY, wall.position[2]]} receiveShadow>
@@ -153,6 +158,30 @@ export function OfficeArchitecture() {
           </group>
         );
       })}
+
+      {/* Enclosed Interior Ceiling & Architectural LED Beams (FPP Mode Only) */}
+      {isFpp && (
+        <group>
+          <mesh position={[0, 2.95, 4.75]} rotation={[Math.PI / 2, 0, 0]} receiveShadow>
+            <planeGeometry args={[36.2, 35.7]} />
+            <meshStandardMaterial color="#EAE7E1" roughness={0.92} />
+          </mesh>
+          {[-8.0, -0.75, 6.5, 13.0, 18.5].map((beamZ) => (
+            <group key={beamZ}>
+              <mesh position={[0, 2.88, beamZ]}>
+                <boxGeometry args={[35.8, 0.1, 0.18]} />
+                <meshStandardMaterial color="#2B2B30" roughness={0.7} />
+              </mesh>
+              {[-12, 0, 12].map((lx) => (
+                <mesh key={lx} position={[lx, 2.91, beamZ + 0.28]}>
+                  <boxGeometry args={[2.6, 0.03, 0.16]} />
+                  <meshBasicMaterial color="#F8F6F0" />
+                </mesh>
+              ))}
+            </group>
+          ))}
+        </group>
+      )}
     </group>
   );
 }

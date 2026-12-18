@@ -15,11 +15,16 @@ import type {
   Vec3,
 } from '../types/office.ts';
 
+export type CameraMode = 'fpp' | 'tpp';
+
 export interface LocalAvatarState {
   x: number;
   y: number;
   z: number;
   rotationY: number;
+  lookYaw: number;
+  lookPitch: number;
+  eyeHeight: number;
   isMoving: boolean;
   seatId: string | null;
 }
@@ -90,6 +95,9 @@ export const localAvatarRef: LocalAvatarState = {
   y: SPAWN_POSITION[1],
   z: SPAWN_POSITION[2],
   rotationY: Math.PI,
+  lookYaw: Math.PI,
+  lookPitch: -0.04,
+  eyeHeight: 1.52,
   isMoving: false,
   seatId: null,
 };
@@ -132,6 +140,8 @@ interface OfficeStoreState {
   connectionStatus: ConnectionStatus;
   currentRoomId: RoomId;
   seatedChairId: string | null;
+  cameraMode: CameraMode;
+  isPointerLocked: boolean;
   cameraZoom: number;
   showMinimap: boolean;
   showPresencePanel: boolean;
@@ -181,6 +191,9 @@ interface OfficeStoreState {
   setCameraZoom: (zoom: number) => void;
   adjustCameraZoom: (delta: number) => void;
   resetCameraZoom: () => void;
+  setCameraMode: (mode: CameraMode) => void;
+  toggleCameraMode: () => void;
+  setPointerLocked: (locked: boolean) => void;
   toggleMinimap: () => void;
   togglePresencePanel: () => void;
 
@@ -228,6 +241,8 @@ export const useOfficeStore = create<OfficeStoreState>((set, get) => ({
   connectionStatus: 'idle',
   currentRoomId: 'lobby',
   seatedChairId: null,
+  cameraMode: 'fpp',
+  isPointerLocked: false,
   cameraZoom: 1.0,
   showMinimap: true,
   showPresencePanel: false,
@@ -353,6 +368,7 @@ export const useOfficeStore = create<OfficeStoreState>((set, get) => ({
       selfId: null,
       connectionStatus: 'idle',
       seatedChairId: null,
+      isPointerLocked: false,
       remotePlayers: {},
       activeModal: null,
       activeSidePanel: null,
@@ -554,6 +570,20 @@ export const useOfficeStore = create<OfficeStoreState>((set, get) => ({
   adjustCameraZoom: (delta) =>
     set((state) => ({ cameraZoom: clampZoom(state.cameraZoom + delta) })),
   resetCameraZoom: () => set({ cameraZoom: 1.0 }),
+  setCameraMode: (cameraMode) =>
+    set((state) => ({
+      cameraMode,
+      isPointerLocked: cameraMode === 'fpp' ? state.isPointerLocked : false,
+    })),
+  toggleCameraMode: () =>
+    set((state) => {
+      const nextMode: CameraMode = state.cameraMode === 'fpp' ? 'tpp' : 'fpp';
+      return {
+        cameraMode: nextMode,
+        isPointerLocked: nextMode === 'fpp' ? state.isPointerLocked : false,
+      };
+    }),
+  setPointerLocked: (isPointerLocked) => set({ isPointerLocked }),
   toggleMinimap: () => set((state) => ({ showMinimap: !state.showMinimap })),
   togglePresencePanel: () =>
     set((state) => ({ showPresencePanel: !state.showPresencePanel })),
@@ -562,6 +592,7 @@ export const useOfficeStore = create<OfficeStoreState>((set, get) => ({
     set((state) => ({
       activeModal,
       unlockModalRoom: activeModal === 'room_unlock' ? state.unlockModalRoom : null,
+      isPointerLocked: activeModal !== null ? false : state.isPointerLocked,
     })),
   setActiveSidePanel: (activeSidePanel) => set({ activeSidePanel }),
   openGalleryProfileModal: (selectedGalleryProfile) =>

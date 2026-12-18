@@ -30,6 +30,7 @@ export function LocalAvatar() {
   const fullName = useOfficeStore((state) => state.profile?.full_name ?? 'You');
   const avatarColor = useOfficeStore((state) => state.profile?.avatar_color ?? '#3F7D58');
   const seatedChairId = useOfficeStore((state) => state.seatedChairId);
+  const cameraMode = useOfficeStore((state) => state.cameraMode);
   const prevSeatedChairRef = useRef<string | null>(null);
 
   const rootRef = useRef<THREE.Group>(null);
@@ -117,16 +118,11 @@ export function LocalAvatar() {
     const keys = keysRef.current;
     const store = useOfficeStore.getState();
 
-    let moveX = 0;
-    let moveZ = 0;
-    if (isAuthenticated && store.activeModal === null) {
-      if (keys.left) moveX -= 1;
-      if (keys.right) moveX += 1;
-      if (keys.forward) moveZ -= 1;
-      if (keys.backward) moveZ += 1;
-    }
+    const inputForward = (keys.forward ? 1 : 0) - (keys.backward ? 1 : 0);
+    const inputRight = (keys.right ? 1 : 0) - (keys.left ? 1 : 0);
+    const isMoving =
+      isAuthenticated && store.activeModal === null && (inputForward !== 0 || inputRight !== 0);
 
-    const isMoving = moveX !== 0 || moveZ !== 0;
     const pos = positionRef.current;
     const isAdmin = store.profile?.role === 'admin';
     const currentDetected = detectRoomAtPosition(pos.x, pos.z);
@@ -163,48 +159,82 @@ export function LocalAvatar() {
       store.standUpFromChair();
       activeSeatId = null;
     }
+
+    const justSatOnChair =
+      prevSeatedChairRef.current !== activeSeatId && activeSeatId !== null;
     prevSeatedChairRef.current = activeSeatId;
 
     const activeChair =
       activeSeatId !== null
         ? MEETING_CHAIRS.find((c) => c.id === activeSeatId) ?? null
         : null;
+    if (justSatOnChair && activeChair) {
+      localAvatarRef.lookYaw = activeChair.rotationY;
+      localAvatarRef.lookPitch = -0.05;
+    }
+
     const effectiveMoving = isMoving && activeChair === null;
+    const isFpp = store.cameraMode === 'fpp';
 
     if (activeChair) {
       const seatFactor = 1 - Math.exp(-14 * delta);
       pos.x = THREE.MathUtils.lerp(pos.x, activeChair.seatPosition[0], seatFactor);
       pos.z = THREE.MathUtils.lerp(pos.z, activeChair.seatPosition[2], seatFactor);
-      const yawDelta = normalizeAngleDelta(pos.rotationY, activeChair.rotationY);
+      const targetYaw = isFpp ? localAvatarRef.lookYaw : activeChair.rotationY;
+      const yawDelta = normalizeAngleDelta(pos.rotationY, targetYaw);
       pos.rotationY += yawDelta * seatFactor;
       pos.stridePhase = 0;
     } else if (effectiveMoving) {
-      const length = Math.hypot(moveX, moveZ);
-      const nx = moveX / length;
-      const nz = moveZ / length;
+      let rawMoveX = 0;
+      let rawMoveZ = 0;
+      if (isFpp) {
+        const yaw = localAvatarRef.lookYaw;
+        const forwardX = Math.sin(yaw);
+        const forwardZ = Math.cos(yaw);
+        const rightX = -Math.cos(yaw);
+        const rightZ = Math.sin(yaw);
+        rawMoveX = forwardX * inputForward + rightX * inputRight;
+        rawMoveZ = forwardZ * inputForward + rightZ * inputRight;
+      } else {
+        rawMoveX = inputRight;
+        rawMoveZ = -inputForward;
+      }
 
-      const targetX = pos.x + nx * AVATAR_SPEED * delta;
-      const targetZ = pos.z + nz * AVATAR_SPEED * delta;
+      const length = Math.hypot(rawMoveX, rawMoveZ);
+      if (length > 0.0001) {
+        const nx = rawMoveX / length;
+        const nz = rawMoveZ / length;
 
-      const activeColliders = getActiveColliders(store.unlockedRooms, isAdmin);
-      const resolved = resolveAvatarMovement(
-        pos.x,
-        pos.z,
-        targetX,
-        targetZ,
-        AVATAR_RADIUS,
-        activeColliders,
-      );
+        const targetX = pos.x + nx * AVATAR_SPEED * delta;
+        const targetZ = pos.z + nz * AVATAR_SPEED * delta;
 
-      pos.x = resolved.x;
-      pos.z = resolved.z;
+        const activeColliders = getActiveColliders(store.unlockedRooms, isAdmin);
+        const resolved = resolveAvatarMovement(
+          pos.x,
+          pos.z,
+          targetX,
+          targetZ,
+          AVATAR_RADIUS,
+          activeColliders,
+        );
 
-      const targetYaw = Math.atan2(nx, nz);
-      const angleDelta = normalizeAngleDelta(pos.rotationY, targetYaw);
-      pos.rotationY += angleDelta * Math.min(1, 12 * delta);
-      pos.stridePhase += delta * 11;
+        pos.x = resolved.x;
+        pos.z = resolved.z;
+
+        if (isFpp) {
+          pos.rotationY = localAvatarRef.lookYaw;
+        } else {
+          const targetYaw = Math.atan2(nx, nz);
+          const angleDelta = normalizeAngleDelta(pos.rotationY, targetYaw);
+          pos.rotationY += angleDelta * Math.min(1, 12 * delta);
+        }
+        pos.stridePhase += delta * 11;
+      }
     } else {
       pos.stridePhase = 0;
+      if (isFpp) {
+        pos.rotationY = localAvatarRef.lookYaw;
+      }
     }
 
     localAvatarRef.x = pos.x;
@@ -278,16 +308,18 @@ export function LocalAvatar() {
 
   return (
     <group ref={rootRef}>
-      <AvatarMesh
-        name={fullName}
-        color={avatarColor}
-        isLocal
-        isSitting={seatedChairId !== null}
-        leftLegRef={leftLegRef}
-        rightLegRef={rightLegRef}
-        leftArmRef={leftArmRef}
-        rightArmRef={rightArmRef}
-      />
+      {cameraMode === 'tpp' && (
+        <AvatarMesh
+          name={fullName}
+          color={avatarColor}
+          isLocal
+          isSitting={seatedChairId !== null}
+          leftLegRef={leftLegRef}
+          rightLegRef={rightLegRef}
+          leftArmRef={leftArmRef}
+          rightArmRef={rightArmRef}
+        />
+      )}
     </group>
   );
 }

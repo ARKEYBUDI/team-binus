@@ -5,6 +5,7 @@ import {
   Code2,
   Compass,
   Cpu,
+  Eye,
   FolderArchive,
   Frame,
   KeyRound,
@@ -271,6 +272,9 @@ export function OfficeHud() {
   const connectionStatus = useOfficeStore((state) => state.connectionStatus);
   const remotePlayers = useOfficeStore((state) => state.remotePlayers);
   const cameraZoom = useOfficeStore((state) => state.cameraZoom);
+  const cameraMode = useOfficeStore((state) => state.cameraMode);
+  const isPointerLocked = useOfficeStore((state) => state.isPointerLocked);
+  const activeModal = useOfficeStore((state) => state.activeModal);
   const showMinimap = useOfficeStore((state) => state.showMinimap);
   const showPresencePanel = useOfficeStore((state) => state.showPresencePanel);
   const proximityPrompt = useOfficeStore((state) => state.proximityPrompt);
@@ -278,6 +282,7 @@ export function OfficeHud() {
 
   const adjustCameraZoom = useOfficeStore((state) => state.adjustCameraZoom);
   const resetCameraZoom = useOfficeStore((state) => state.resetCameraZoom);
+  const toggleCameraMode = useOfficeStore((state) => state.toggleCameraMode);
   const toggleMinimap = useOfficeStore((state) => state.toggleMinimap);
   const togglePresencePanel = useOfficeStore((state) => state.togglePresencePanel);
   const setActiveModal = useOfficeStore((state) => state.setActiveModal);
@@ -330,6 +335,14 @@ export function OfficeHud() {
 
   return (
     <div className="pointer-events-none fixed inset-0 z-20 flex flex-col justify-between p-4 sm:p-5">
+      {/* Minimalist Center Crosshair for FPP Mode */}
+      {cameraMode === 'fpp' && activeModal === null && (
+        <div
+          aria-hidden="true"
+          className="pointer-events-none fixed left-1/2 top-1/2 z-10 h-1.5 w-1.5 -translate-x-1/2 -translate-y-1/2 rounded-full bg-[#F4F4F5]/75 ring-1 ring-[#18181B]/70"
+        />
+      )}
+
       {/* Top Bar */}
       <div className="flex items-start justify-between gap-3">
         {/* Top-Left Room Indicator */}
@@ -426,6 +439,21 @@ export function OfficeHud() {
               <ZoomOut className="h-3.5 w-3.5" aria-hidden="true" />
             </button>
           </div>
+
+          <button
+            type="button"
+            onClick={toggleCameraMode}
+            aria-label={cameraMode === 'fpp' ? 'Ganti ke 3rd Person' : 'Ganti ke First Person (FPP)'}
+            title="Tekan V untuk mengganti mode kamera"
+            className={`flex h-9 items-center gap-1.5 rounded-lg border px-3 text-xs font-medium shadow-lg transition-colors ${
+              cameraMode === 'fpp'
+                ? 'border-[#3F7D58] bg-[#202024] text-[#F4F4F5]'
+                : 'border-[#2E2E34] bg-[#18181B]/95 text-[#A1A1AA] hover:text-[#F4F4F5]'
+            }`}
+          >
+            <Eye className="h-3.5 w-3.5 text-[#529970]" aria-hidden="true" />
+            <span>{cameraMode === 'fpp' ? 'FPP' : '3rd'}</span>
+          </button>
 
           <button
             type="button"
@@ -553,10 +581,18 @@ export function OfficeHud() {
                     {key}
                   </kbd>
                 ))}
-                <span className="ml-1 text-[#A1A1AA]">or Arrows to Move</span>
+                <span className="ml-1 text-[#A1A1AA]">Jalan</span>
               </div>
               <span className="h-3.5 w-px bg-[#2E2E34]" aria-hidden="true" />
-              <span>Scroll to Zoom</span>
+              {cameraMode === 'fpp' ? (
+                <span>
+                  {isPointerLocked
+                    ? 'Mouse Lihat Sekeliling · ESC Lepas Kursor · V Ganti Kamera'
+                    : 'Tahan & Geser Mouse / Klik 2x Lihat Sekeliling · V Ganti Kamera'}
+                </span>
+              ) : (
+                <span>Scroll Zoom · V Ganti ke FPP</span>
+              )}
             </div>
           )}
         </div>
